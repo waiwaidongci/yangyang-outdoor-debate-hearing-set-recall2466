@@ -95,7 +95,23 @@ def history(db, data):
     return {"stream": stream, "frames": [Snapshot.from_row(row).describe() for row in rows]}
 
 
-def difference(db, data):
+def business_index(rows, key, assess=None):
+    """Index rows by business identity, excluding the transcription event id.
+
+    Rewriting a row under a new 抄录号 does not change the counted stock, so the
+    event id is not part of the compared content. `assess` may attach derived
+    values (such as the per-row balance) to the compared content.
+    """
+    indexed = {}
+    for row in rows:
+        content = {field: value for field, value in row.items() if field != "event"}
+        if assess is not None:
+            content = content | assess(row)
+        indexed[key(row)] = content
+    return indexed
+
+
+def difference(db, data, key=None, assess=None):
     inputs.fields(data, ("stream", "before", "after"))
     stream = inputs.token(data["stream"], "stream")
     first = inputs.number(data["before"], "before", 1, 2**62)
@@ -103,8 +119,10 @@ def difference(db, data):
     before, after = (load(db, stream, revision) for revision in (first, last))
     if not (before and after):
         raise ServiceError(404, "frame_unknown", "Both revisions must exist to compare observations")
-    old, new = ({row["event"]: row for row in snapshot.rows} for snapshot in (before, after))
-    changed = [key for key in sorted(old.keys() & new.keys()) if old[key] != new[key]]
+    identify = key if key is not None else (lambda row: row["event"])
+    old, new = (business_index(snapshot.rows, identify, assess) for snapshot in (before, after))
+    changed = [{"subject": name, "before": old[name], "after": new[name]}
+               for name in sorted(old.keys() & new.keys()) if old[name] != new[name]]
     return {"stream": stream, "before": first, "after": last, "introduced": sorted(new.keys() - old.keys()),
             "removed": sorted(old.keys() - new.keys()), "changed": changed,
             "same_evidence": before.digest == after.digest}

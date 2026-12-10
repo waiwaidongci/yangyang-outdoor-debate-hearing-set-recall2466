@@ -13,3 +13,8 @@ POST 请求使用 application/json 和固定 Content-Length，最多 256 KiB。�
 
 只有明确声明可重放的动作才使用 Idempotency-Key。业务读取始终重新读取状态或权限。
 审计接口只返回动作、时间和输入摘要。
+
+查询类动作（`list-*`、`inspect-*`、`diagnose-incidents`、`incident-history`、
+`compare-*`、`inventory-history`）在 WAL 快照上只读执行，不写审计、不占写锁；
+补录（每批 40 行）与查差并发时查询都能拿到答复，95% 在 100 毫秒以内。
+其余动作在单个写事务内提交并记录审计。

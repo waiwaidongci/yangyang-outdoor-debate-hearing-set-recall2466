@@ -52,12 +52,10 @@ def compose(db, data, rule):
         raise ServiceError(409, "inventory_moved", "Record a frame against the active inventory version")
     inventory = observations.known_inventory(db, frame)
     health = diagnostics.get(db, stream, frame.revision)
-    if health["incident_count"]:
-        options = []
-        reason = "invariant_hold"
-    else:
-        options = rule.rank(inventory, frame.rows, request, frame.at)
-        reason = "ready" if options else "no_match"
+    held = rule.held_machines(health["violations"])
+    options = [option for option in rule.rank(inventory, frame.rows, request, frame.at)
+               if not rule.option_machines(option) & held]
+    reason = "ready" if options else ("invariant_hold" if health["incident_count"] else "no_match")
     seen = set()
     for item in options:
         if not isinstance(item["id"], str) or not 1 <= len(item["id"]) <= 260 or item["id"] in seen:
@@ -65,29 +63,43 @@ def compose(db, data, rule):
         seen.add(item["id"])
     report = {"request_id": identity, "stream": stream, "revision": frame.revision, "inventory_version": active["version"],
               "status": reason, "options": options, "incident_count": health["incident_count"],
-              "open_rules": sorted(health["counts_by_rule"]), "frame_digest": frame.digest}
+              "open_rules": sorted(health["counts_by_rule"]), "held_machines": sorted(held),
+              "frame_digest": frame.digest}
     db.execute("INSERT INTO dispatch_proposals VALUES (?, ?, ?, ?, ?, ?, ?)",
                (identity, stream, frame.revision, checksum, active["version"], encode(request), encode(report)))
     return report
 
 
-def verify(db, row):
-    latest = observations.load(db, row["stream"])
+def verify(db, row, rule):
+    """Live validity of a frozen recommendation against the current evidence.
+
+    A later revision only stales the recommendation when it re-measures a
+    machine the recommendation would sign out; late recounts that only touch
+    other cabinets leave the original recommendation issuable.
+    """
     active = inputs.active(db)
     if row["inventory_version"] != active["version"]:
         return "inventory_moved"
-    if row["revision"] != latest.revision:
-        return "measurements_moved"
-    return json.loads(row["recommendation"])["status"]
+    recommendation = json.loads(row["recommendation"])
+    machines = set()
+    for option in recommendation["options"]:
+        machines |= rule.option_machines(option)
+    latest = observations.load(db, row["stream"])
+    if machines and row["revision"] != latest.revision:
+        pinned = observations.load(db, row["stream"], row["revision"])
+        if rule.evidence_moved(pinned.rows, latest.rows, machines):
+            return "measurements_moved"
+    return recommendation["status"]
 
 
-def inspect(db, data):
+def inspect(db, data, rule):
     inputs.fields(data, ("request_id",))
     row = load(db, inputs.token(data["request_id"], "request_id"))
-    return json.loads(row["recommendation"]) | {"criteria": json.loads(row["criteria"]), "validity": verify(db, row)}
+    return json.loads(row["recommendation"]) | {"criteria": json.loads(row["criteria"]),
+                                                "validity": verify(db, row, rule)}
 
 
-def release(db, data):
+def release(db, data, rule):
     inputs.fields(data, ("receipt", "request_id", "operator", "option_id", "released_at"))
     receipt = inputs.token(data["receipt"], "receipt")
     identity = inputs.token(data["request_id"], "request_id")
@@ -102,7 +114,7 @@ def release(db, data):
         if (previous["request_id"], previous["operator"], previous["released_at"], json.loads(previous["selection"])["id"]) == (identity, operator, at, target):
             return public_receipt(previous, row)
         raise ServiceError(409, "receipt_conflict", "Receipt identifier already names another dispatch")
-    status = verify(db, row)
+    status = verify(db, row, rule)
     if status != "ready":
         raise ServiceError(409, status, "Dispatch requires a current, eligible recommendation")
     frame = observations.load(db, row["stream"], row["revision"])
@@ -111,6 +123,12 @@ def release(db, data):
     candidate = next((item for item in json.loads(row["recommendation"])["options"] if item["id"] == target), None)
     if candidate is None:
         raise ServiceError(404, "option_unknown", "No such option in the recommendation")
+    latest = observations.load(db, row["stream"])
+    held = rule.held_machines(diagnostics.get(db, row["stream"], latest.revision)["violations"])
+    blocked = sorted(rule.option_machines(candidate) & held)
+    if blocked:
+        raise ServiceError(409, "machine_held",
+                           "Machines under investigation cannot be signed out: " + ", ".join(blocked))
     if "release_until" in candidate and at > candidate["release_until"]:
         raise ServiceError(409, "option_window_elapsed", "The selected option has already reached its start window")
     db.execute("INSERT INTO release_register VALUES (?, ?, ?, ?, ?)", (receipt, identity, operator, at, encode(candidate)))
@@ -124,14 +142,14 @@ def public_receipt(receipt, proposal):
                             "inventory_version": proposal["inventory_version"]}
 
 
-def receipt_detail(db, data):
+def receipt_detail(db, data, rule):
     inputs.fields(data, ("receipt",))
     token = inputs.token(data["receipt"], "receipt")
     row = db.execute("SELECT * FROM release_register WHERE receipt=?", (token,)).fetchone()
     if row is None:
         raise ServiceError(404, "receipt_unknown", "No dispatch receipt with this identifier")
     proposal = load(db, row["request_id"])
-    return public_receipt(row, proposal) | {"current_validity": verify(db, proposal)}
+    return public_receipt(row, proposal) | {"current_validity": verify(db, proposal, rule)}
 
 
 def release_history(db, data):

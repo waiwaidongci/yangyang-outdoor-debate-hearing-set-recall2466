@@ -13,10 +13,18 @@ Action = Callable[[sqlite3.Connection, dict], dict]
 
 
 class Application:
-    def __init__(self, path, configure, actions: Mapping[str, Action], replay_actions=None):
+    def __init__(self, path, configure, actions: Mapping[str, Action], replay_actions=None, read_actions=None):
         self.storage = Storage(path, configure)
         self.actions = dict(actions)
-        self.replay_actions = set(self.actions if replay_actions is None else replay_actions)
+        self.read_actions = set(read_actions or ())
+        unknown = self.read_actions - set(self.actions)
+        if unknown:
+            raise ValueError(f"Read actions are not registered: {sorted(unknown)}")
+        if replay_actions is None:
+            replay_actions = set(self.actions) - self.read_actions
+        self.replay_actions = set(replay_actions)
+        if self.replay_actions & self.read_actions:
+            raise ValueError("Snapshot reads cannot store idempotency receipts")
 
     def dispatch(self, action, data, request_id=None):
         operation = self.actions.get(action)
@@ -24,6 +32,8 @@ class Application:
             raise ServiceError(404, "unknown_action", f"No action named {action}")
         if request_id is not None and not REQUEST_ID.fullmatch(request_id):
             raise ServiceError(400, "invalid_request_id", "Use 1–128 identifier characters")
+        if action in self.read_actions:
+            return self.snapshot_read(action, operation, data), False
         if action not in self.replay_actions:
             request_id = None  # Recheck volatile state and permission changes.
         digest = payload_hash(data)
@@ -59,6 +69,18 @@ class Application:
                 if getattr(exc, "sqlite_errorname", "") in {"SQLITE_BUSY", "SQLITE_LOCKED"}:
                     raise ServiceError(503, "database_busy", "State is busy. Retry the request.") from exc
                 raise
+
+    def snapshot_read(self, action, operation, data):
+        """Run a query against one consistent snapshot, with no write side effects."""
+        with self.storage.connection() as db:
+            try:
+                with self.storage.snapshot(db):
+                    result = operation(db, data)
+                if not isinstance(result, dict):
+                    raise TypeError(f"Action {action} returned a non-object result")
+                return json.loads(encode(result))
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ServiceError(422, "invalid_action_input", str(exc)) from exc
 
     def recent_actions(self, limit=25):
         with self.storage.connection() as db:

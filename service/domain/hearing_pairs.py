@@ -1,7 +1,7 @@
 """Match hearing receivers to charged, compatible cradle banks and reconcile kit counts."""
 from collections import Counter, defaultdict
 
-from . import diagnostics as diag, inventory as fields
+from . import diagnostics as diag, inventory as fields, observations
 
 
 REQUIRED = ("channels", "sets", "minimum_charge")
@@ -46,15 +46,18 @@ def analyze(catalog, rows):
                                          {key: row[key] for key in ("receiver", "cradle")}))
             continue
         if not compatible(receiver, cradle, row["channel"]):
-            problems.append(diag.finding("pairing", event, 1, {"channel": row["channel"], "receiver_socket": receiver["socket"],
+            problems.append(diag.finding("pairing", event, 1, {"channel": row["channel"], "receiver": receiver["id"],
+                                                               "cradle": cradle["id"], "receiver_socket": receiver["socket"],
                                                                "cradle_socket": cradle["socket"]}))
         if row["issued"] > 0 and not (receiver["enabled"] and cradle["enabled"]):
             problems.append(diag.finding("disabled_checkout", event, row["issued"], {"receiver": receiver["id"], "cradle": cradle["id"]}))
         balance = row["units"] - row["issued"] + row["returned"] - row["on_hand"]
         if balance:
-            problems.append(diag.finding("stock_conservation", event, abs(balance), {"balance": balance, "measured": row["on_hand"]}))
+            problems.append(diag.finding("stock_conservation", event, abs(balance),
+                                         {"receiver": receiver["id"], "balance": balance, "measured": row["on_hand"]}))
         if row["returned"] > row["issued"]:
-            problems.append(diag.finding("unissued_return", event, row["returned"] - row["issued"], {"returned": row["returned"]}))
+            problems.append(diag.finding("unissued_return", event, row["returned"] - row["issued"],
+                                         {"receiver": receiver["id"], "returned": row["returned"]}))
         used[row["receiver"]] += row["units"]
         receiver_events[row["receiver"]].append(event)
         loads[row["cradle"]].append(row["issued"] - row["returned"])
@@ -75,6 +78,53 @@ def query(data):
     return {"channels": fields.tags(data["channels"], "channels", 4), "sets": fields.number(data["sets"], "sets", 1, 5),
             "minimum_charge": fields.number(data["minimum_charge"], "minimum_charge", 10, 100),
             "limit": fields.number(data.get("limit", 4), "limit", 1, 8)}
+
+
+def stock_key(row):
+    """A count row names one machine; the transcription event id is not its identity."""
+    return row["receiver"]
+
+
+def stock_summary(row):
+    """Per-row stock balance: positive is short (盘亏), negative is surplus (盘盈)."""
+    return {"balance": row["units"] - row["issued"] + row["returned"] - row["on_hand"]}
+
+
+def held_machines(violations):
+    """Machines locked by open findings: the per-machine hold scope (逐机暂扣).
+
+    A finding holds the machines its evidence names; findings about a machine
+    itself (duplicate listing, overbooked cradle) hold that subject. Cleared
+    machines in the same cabinet stay releasable.
+    """
+    held = set()
+    for item in violations:
+        if item["rule"] in ("receiver_duplicate", "cradle_overbooked"):
+            held.add(item["subject"])
+            continue
+        evidence = item["evidence"]
+        for name in ("receiver", "cradle"):
+            if evidence.get(name):
+                held.add(evidence[name])
+    return held
+
+
+def option_machines(option):
+    """Machine identifiers a recommended option would sign out."""
+    machines = set()
+    for pair in option["pairs"]:
+        machines.add(pair["receiver"])
+        machines.add(pair["cradle"])
+    return machines
+
+
+def evidence_moved(before_rows, after_rows, machines):
+    """True when count rows touching any of the machines differ, transcription ids aside."""
+    def scoped(rows):
+        return {name: content for name, content in observations.business_index(rows, stock_key).items()
+                if name in machines or content["cradle"] in machines}
+
+    return scoped(before_rows) != scoped(after_rows)
 
 
 def staging(rows):
@@ -166,7 +216,6 @@ def rank(catalog, rows, request, at):
 def supply(db, data):
     fields.fields(data, ("stream", "channels"))
     channels = fields.tags(data["channels"], "channels", 4)
-    from . import observations
     frame = observations.current_version(db, fields.token(data["stream"], "stream"))
     inventory = observations.known_inventory(db, frame)
     hand, ports = staging(frame.rows)

@@ -55,6 +55,19 @@ class Storage:
             db.rollback()
             raise
 
+    @staticmethod
+    @contextmanager
+    def snapshot(db):
+        # Deferred read: a consistent WAL snapshot without the write
+        # reservation, so queries never queue behind a concurrent writer.
+        db.execute("BEGIN")
+        try:
+            yield
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+
     def ready(self):
         with self.connection() as db:
             return (db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

@@ -33,6 +33,34 @@ class MeasurementTests(Workbench):
         self.assertFalse(delta["same_evidence"])
         self.assertEqual(len(delta["changed"]), 1)
 
+    def test_transcription_id_change_alone_is_not_a_difference(self):
+        self.start()
+        renamed = [row | {"event": f"{row['event']}-copy"} for row in self.initial["measurements"]]
+        self.run_step(4, measurements=renamed)
+        delta = self.app.dispatch("compare-measurement-frames",
+                                  {"stream": self.stream, "before": 1, "after": 2})[0]
+        self.assertEqual(delta["changed"], [])
+        self.assertEqual(delta["introduced"], [])
+        self.assertEqual(delta["removed"], [])
+        self.assertFalse(delta["same_evidence"])
+
+    def test_loss_to_surplus_flip_is_visible_per_machine(self):
+        self.start()
+        loss = [self.initial["measurements"][0] | {"event": "green-recount", "on_hand": 0},
+                self.initial["measurements"][1]]
+        self.run_step(4, measurements=loss)
+        surplus = [loss[0] | {"event": "green-verify", "on_hand": 2}, loss[1]]
+        self.run_step(8, measurements=surplus)
+        delta = self.app.dispatch("compare-measurement-frames",
+                                  {"stream": self.stream, "before": 2, "after": 3})[0]
+        self.assertEqual(delta["introduced"], [])
+        self.assertEqual(delta["removed"], [])
+        self.assertEqual(len(delta["changed"]), 1)
+        entry = delta["changed"][0]
+        self.assertEqual(entry["subject"], "hearing-green")
+        self.assertEqual((entry["before"]["balance"], entry["after"]["balance"]), (1, -1))
+        self.assertNotIn("event", entry["before"])
+
     def test_duplicate_observation_key_is_rejected_atomically(self):
         self.start()
         twice = [self.initial["measurements"][0]] * 2
